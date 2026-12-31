@@ -21,8 +21,8 @@ _MAX_ENCODED_CANDIDATES = 1024
 
 _PRIORITY: dict[str, int] = {
     "pem": 0,
-    "obfuscated_secret": 1,
-    "api_key": 2,
+    "api_key": 1,
+    "obfuscated_secret": 2,
     "encoded_secret": 3,
     "marker": 4,
     "card": 5,
@@ -125,6 +125,7 @@ _HEX_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _LOWER_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
 _LOWER_PATH_RE = re.compile(r"^[a-z0-9/_.-]+$")
 _SNAKE_OR_KEBAB_WORDS_RE = re.compile(r"^[a-z]+(?:[_-][a-z]+)+$")
+_SHORT_LOWER_WORD_RE = re.compile(r"^[a-z]{1,12}$")
 
 
 @dataclass(frozen=True)
@@ -183,8 +184,8 @@ def _is_printable_ascii(data: bytes) -> bool:
     return bool(data) and all(32 <= byte <= 126 or byte in (9, 10, 13) for byte in data)
 
 
-def _scan_direct(text: str) -> list[Finding]:
-    """Single-pass direct detector for secrets, PII, markers, and line-split obfuscation."""
+def _scan_direct_core(text: str) -> list[Finding]:
+    """Single-line direct detector for secrets, PII, markers, cards, and tax/bank IDs."""
     findings: list[Finding] = []
 
     for match in _PEM_RE.finditer(text):
@@ -292,37 +293,98 @@ def _scan_direct(text: str) -> list[Finding]:
                     )
                 )
 
-    if "\n" in text or "\r" in text:
-        for label, strict_re, split_re, preview in _LINE_SPLIT_API_SPECS:
-            for match in split_re.finditer(text):
-                original_span = match.group(0)
-                if "\n" not in original_span and "\r" not in original_span:
-                    continue
-                collapsed = _INLINE_BREAK_RE.sub("", original_span)
-                if strict_re.fullmatch(collapsed):
-                    findings.append(
-                        Finding(
-                            kind="obfuscated_secret",
-                            label=f"{label}_line_split",
-                            start=match.start(),
-                            end=match.end(),
-                            redacted_preview=preview,
-                        )
-                    )
-        for match in _LINE_SPLIT_PRIVATE_RE.finditer(text):
-            original_span = match.group(0)
-            if "\n" in original_span or "\r" in original_span:
+    return findings
+
+
+def _extract_segments(text: str, start: int, end: int) -> list[tuple[int, int, str]]:
+    """Split a match span into `(start, end, segment_text)` parts across line breaks."""
+    raw = text[start:end]
+    segments: list[tuple[int, int, str]] = []
+    cursor = 0
+    for sep in _INLINE_BREAK_RE.finditer(raw):
+        segments.append((start + cursor, start + sep.start(), raw[cursor : sep.start()]))
+        cursor = sep.end()
+    segments.append((start + cursor, end, raw[cursor:]))
+    return segments
+
+
+def _is_standalone_continuation(
+    text: str,
+    seg: str,
+    seg_start: int,
+    seg_end: int,
+    first_seg_start: int,
+    existing_spans: list[tuple[int, int]],
+) -> bool:
+    """Allow extending a complete line-1 key only onto standalone non-secret continuations."""
+    if not any(ch.isalnum() for ch in seg) or _SHORT_LOWER_WORD_RE.fullmatch(seg):
+        return False
+    pos = seg_end
+    length = len(text)
+    while pos < length and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos < length and text[pos] not in ("\r", "\n"):
+        return False
+    for span_start, span_end in existing_spans:
+        if span_start > first_seg_start and span_start < seg_end and seg_start < span_end:
+            return False
+    return True
+
+
+def _scan_line_split(text: str, existing_spans: list[tuple[int, int]]) -> list[Finding]:
+    """Detect line-split API keys and `[PRIVATE]` markers without swallowing unrelated line 2."""
+    if "\n" not in text and "\r" not in text:
+        return []
+    findings: list[Finding] = []
+    for label, strict_re, split_re, preview in _LINE_SPLIT_API_SPECS:
+        for match in split_re.finditer(text):
+            segments = _extract_segments(text, match.start(), match.end())
+            if len(segments) < 2:
+                continue
+            first_start = segments[0][0]
+            acc_parts = [segments[0][2]]
+            end_pos = segments[0][1]
+            for seg_start, seg_end, seg_text in segments[1:]:
+                if strict_re.fullmatch("".join(acc_parts)) and not _is_standalone_continuation(
+                    text, seg_text, seg_start, seg_end, first_start, existing_spans
+                ):
+                    break
+                acc_parts.append(seg_text)
+                end_pos = seg_end
+            if end_pos == segments[0][1]:
+                continue
+            collapsed = "".join(acc_parts)
+            if strict_re.fullmatch(collapsed):
                 findings.append(
                     Finding(
                         kind="obfuscated_secret",
-                        label="private_marker_line_split",
-                        start=match.start(),
-                        end=match.end(),
-                        redacted_preview="marker:***",
+                        label=f"{label}_line_split",
+                        start=first_start,
+                        end=end_pos,
+                        redacted_preview=preview,
                     )
                 )
-
+    for match in _LINE_SPLIT_PRIVATE_RE.finditer(text):
+        original_span = match.group(0)
+        if "\n" in original_span or "\r" in original_span:
+            findings.append(
+                Finding(
+                    kind="obfuscated_secret",
+                    label="private_marker_line_split",
+                    start=match.start(),
+                    end=match.end(),
+                    redacted_preview="marker:***",
+                )
+            )
     return findings
+
+
+def _scan_direct(text: str) -> list[Finding]:
+    """Single-pass direct detector including line-split obfuscation (for decoded payloads)."""
+    core = _scan_direct_core(text)
+    if "\n" not in text and "\r" not in text:
+        return core
+    return [*core, *_scan_line_split(text, [(item.start, item.end) for item in core])]
 
 
 def _trim_incomplete_pct(value: str) -> str:
@@ -482,20 +544,29 @@ def _scan_high_entropy(text: str) -> list[Finding]:
 
 
 def _resolve_overlaps(findings: list[Finding]) -> list[Finding]:
-    ranked = sorted(
-        findings,
-        key=lambda item: (_PRIORITY.get(item.kind, 99), item.start, -(item.end - item.start)),
-    )
-    kept: list[Finding] = []
-    for candidate in ranked:
-        overlaps = any(
-            not (candidate.end <= existing.start or candidate.start >= existing.end)
-            for existing in kept
-        )
-        if not overlaps:
-            kept.append(candidate)
-    kept.sort(key=lambda item: (item.start, item.end))
-    return kept
+    """Merge overlapping spans into disjoint unions so no secret tail is ever dropped."""
+    if not findings:
+        return []
+    ordered = sorted(findings, key=lambda item: (item.start, -(item.end - item.start)))
+    merged: list[Finding] = [ordered[0]]
+    for candidate in ordered[1:]:
+        prev = merged[-1]
+        if candidate.start < prev.end:
+            winner = (
+                prev
+                if _PRIORITY.get(prev.kind, 99) <= _PRIORITY.get(candidate.kind, 99)
+                else candidate
+            )
+            merged[-1] = Finding(
+                kind=winner.kind,
+                label=winner.label,
+                start=prev.start,
+                end=max(prev.end, candidate.end),
+                redacted_preview=winner.redacted_preview,
+            )
+        else:
+            merged.append(candidate)
+    return merged
 
 
 def _redact(text: str, findings: list[Finding]) -> str:
@@ -516,12 +587,16 @@ def scan_sensitivity(text: str) -> SensitivityReport:
     if not text:
         return SensitivityReport(level="public", findings=[], redacted_text="")
 
-    raw_findings: list[Finding] = []
-    raw_findings.extend(_scan_direct(text))
-    raw_findings.extend(_scan_encoded_once(text))
-    raw_findings.extend(_scan_high_entropy(text))
+    core_findings = _scan_direct_core(text)
+    encoded_findings = _scan_encoded_once(text)
+    existing_spans = [(item.start, item.end) for item in core_findings]
+    existing_spans.extend((item.start, item.end) for item in encoded_findings)
+    line_split_findings = _scan_line_split(text, existing_spans)
+    entropy_findings = _scan_high_entropy(text)
 
-    resolved = _resolve_overlaps(raw_findings)
+    resolved = _resolve_overlaps(
+        [*core_findings, *encoded_findings, *line_split_findings, *entropy_findings]
+    )
     if not resolved:
         return SensitivityReport(level="public", findings=[], redacted_text=text)
     return SensitivityReport(

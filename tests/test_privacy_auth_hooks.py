@@ -453,6 +453,47 @@ def test_line_split_obfuscation_after_alphanumeric_line() -> None:
     assert part2 not in prefix_report.redacted_text
 
 
+def test_complete_key_does_not_leak_line2_secrets_or_eat_prose() -> None:
+    line1_key = "sk-" + "proj-" + "1234567890abcdef"
+    aq_line2 = "AQ." + "12345678901234567890"
+    card_digits = _luhn_complete("453201511283036")
+    card_line2 = f"{card_digits[:4]} {card_digits[4:8]} {card_digits[8:12]} {card_digits[12:]}"
+    acct_line2 = "account 1234567890"
+    email_line2 = "alice@example.com"
+    phone_line2 = "555.123.4567"
+    b64_line2 = base64.b64encode(
+        ("?>? " + "sk-" + "ant-" + "StandardB64Key123456").encode("ascii")
+    ).decode("ascii")
+    assert "/" in b64_line2 or "+" in b64_line2
+
+    cases = [
+        (aq_line2, (aq_line2, "12345678901234567890")),
+        (card_line2, (card_line2, card_digits[4:8], card_digits[8:12], card_digits[12:])),
+        (acct_line2, (acct_line2, "1234567890")),
+        (email_line2, (email_line2, "@example.com")),
+        (phone_line2, (phone_line2, ".123.4567")),
+        (b64_line2, (b64_line2, b64_line2[-10:])),
+    ]
+    for line2, forbidden_fragments in cases:
+        report = scan_sensitivity(f"{line1_key}\n{line2}")
+        assert report.level == "sensitive"
+        assert line1_key not in report.redacted_text
+        for frag in forbidden_fragments:
+            assert frag not in report.redacted_text, f"Tail leaked for {line2!r}: {report}"
+
+    # Standalone trailing secret on line 2 (no punctuation/space) is also fully redacted.
+    second_key = "gsk_" + "1234567890abcdefghij"
+    both_keys = scan_sensitivity(f"{line1_key}\n{second_key}")
+    assert line1_key not in both_keys.redacted_text
+    assert second_key not in both_keys.redacted_text
+
+    # Trailing prose after a complete key stays completely intact.
+    prose_report = scan_sensitivity(f"{line1_key}\nstatus: active")
+    assert prose_report.level == "sensitive"
+    assert line1_key not in prose_report.redacted_text
+    assert "\nstatus: active" in prose_report.redacted_text
+
+
 def test_encoded_budgets_do_not_starve_hex_or_url_scans() -> None:
     # > 1,024 benign 16+ char tokens precede hex and URL-encoded secrets.
     noise_words = " ".join(f"TokenIdentPrefix{i:04d}" for i in range(1200))
