@@ -414,11 +414,15 @@ class _FakeConnection:
         applied_versions: list[str] | None = None,
         schema_exists: bool = True,
         fail_on_substring: str | None = None,
+        fail_on_substrings: tuple[str, ...] = (),
+        fail_on_rollback: bool = False,
         fail_message: str = "boom",
     ) -> None:
         self.applied_versions = list(applied_versions or [])
         self.schema_exists = schema_exists
         self.fail_on_substring = fail_on_substring
+        self.fail_on_substrings = fail_on_substrings
+        self.fail_on_rollback = fail_on_rollback
         self.fail_message = fail_message
         self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
         self.commits = 0
@@ -428,6 +432,8 @@ class _FakeConnection:
     def execute(self, query: str, params: tuple[Any, ...] | None = None) -> _FakeCursor:
         self.executed.append((query, params))
         if self.fail_on_substring and self.fail_on_substring in query:
+            raise RuntimeError(self.fail_message)
+        if any(token in query for token in self.fail_on_substrings):
             raise RuntimeError(self.fail_message)
         if "to_regclass" in query:
             return _FakeCursor([("schema_migrations" if self.schema_exists else None,)])
@@ -442,6 +448,8 @@ class _FakeConnection:
 
     def rollback(self) -> None:
         self.rollbacks += 1
+        if self.fail_on_rollback:
+            raise RuntimeError(f"rollback failed: {self.fail_message}")
 
     def close(self) -> None:
         self.closed = True
@@ -563,6 +571,33 @@ def test_run_migrations_releases_lock_and_sanitizes_dsn_on_error(tmp_path: Path)
     assert meta_fail_conn.rollbacks == 1
     assert "pg_advisory_unlock" in meta_fail_conn.executed[-1][0]
     assert meta_fail_conn.closed is True
+
+
+def test_run_migrations_dropped_connection_does_not_mask_migration_error(tmp_path: Path) -> None:
+    migrate = _load_migrate_module()
+    (tmp_path / "0001_bad.sql").write_text("CREATE TABLE broken;", encoding="utf-8")
+    canary = "dropped-conn-canary-token"
+    dsn = f"postgresql://owner:{canary}@db.example.com/mandala"
+
+    for trigger, expected_msg in (
+        ("CREATE TABLE broken;", "0001_bad.sql"),
+        ("SELECT version FROM schema_migrations", "schema_migrations"),
+        ("pg_advisory_lock", "advisory lock"),
+    ):
+        broken_conn = _FakeConnection(
+            fail_on_substrings=(trigger, "pg_advisory_unlock"),
+            fail_on_rollback=True,
+            fail_message=f"connection lost on {dsn}",
+        )
+        with pytest.raises(migrate.MigrationError, match=expected_msg) as exc_info:
+            migrate.run_migrations(dsn, tmp_path, connect=lambda _url, c=broken_conn: c)
+        assert canary not in str(exc_info.value)
+        assert dsn not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert broken_conn.rollbacks >= 1
+        assert broken_conn.closed is True
+        if trigger != "pg_advisory_lock":
+            assert any("pg_advisory_unlock" in q for q, _ in broken_conn.executed)
 
 
 def test_run_migrations_dry_run_is_read_only(tmp_path: Path) -> None:

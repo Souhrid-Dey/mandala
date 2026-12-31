@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import sys
@@ -99,6 +100,11 @@ def discover_migrations(migrations_dir: Path) -> list[Path]:
     )
 
 
+def _safe_rollback(conn: ConnectionLike) -> None:
+    with contextlib.suppress(Exception):
+        conn.rollback()
+
+
 def _format_db_error(prefix: str, exc: Exception) -> str:
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str) and sqlstate:
@@ -119,7 +125,7 @@ def apply_migrations(
         conn.execute("SELECT pg_advisory_lock(%s)", (ADVISORY_LOCK_KEY,))
         conn.commit()
     except Exception as exc:
-        conn.rollback()
+        _safe_rollback(conn)
         raise MigrationError(
             _format_db_error("Failed to acquire migration advisory lock", exc)
         ) from None
@@ -148,7 +154,7 @@ def apply_migrations(
                 conn.commit()
                 already_applied = {str(item[0]) for item in existing_rows}
         except Exception as exc:
-            conn.rollback()
+            _safe_rollback(conn)
             raise MigrationError(
                 _format_db_error("Failed to inspect or initialize schema_migrations", exc)
             ) from None
@@ -170,7 +176,7 @@ def apply_migrations(
                 )
                 conn.commit()
             except Exception as exc:
-                conn.rollback()
+                _safe_rollback(conn)
                 raise MigrationError(
                     _format_db_error(
                         f"Migration {version} failed and was rolled back",
@@ -183,7 +189,7 @@ def apply_migrations(
             conn.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_KEY,))
             conn.commit()
         except Exception:
-            conn.rollback()
+            _safe_rollback(conn)
 
     return applied
 
