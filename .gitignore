@@ -1,0 +1,46 @@
+# Secrets & Live Deployment State (NEVER commit!)
+.env
+.env.*
+!.env.example
+deploy/live/
+vault-local/
+*.pem
+*.key
+*.p12
+*.jks
+mandala-invoker.json
+config.json
+!config.template.json
+
+# Databases & Runtime State
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+data/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Node / Web UI
+node_modules/
+apps/web/dist/
+.wrangler/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# SDD / Scratch
+.superpowers/

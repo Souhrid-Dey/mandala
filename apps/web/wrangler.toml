@@ -1,0 +1,18 @@
+name = "mandala-web"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "dist"
+
+# Fill KV namespace ID during Task 0.7 (never commit secret values!)
+# [[kv_namespaces]]
+# binding = "DEMO_QUOTA_KV"
+# id = "<KV_NAMESPACE_ID>"
+
+[vars]
+DEMO_SANDBOX_ENABLED = "true"
+DEMO_MAX_PER_IP_DAY = "2"
+DEMO_MAX_GLOBAL_DAY = "30"
+
+# Configure encrypted secrets via Cloudflare Pages Dashboard or `wrangler pages secret put`:
+# - TURNSTILE_SECRET
+# - BINDU_DEMO_SECRET
+# - BINDU_API_URL
