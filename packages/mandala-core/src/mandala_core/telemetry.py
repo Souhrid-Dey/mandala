@@ -81,6 +81,26 @@ def truncate_attribute(value: str, max_bytes: int = MAX_ATTRIBUTE_BYTES) -> str:
     return f"{head}{_TRUNCATION_SUFFIX}"
 
 
+def _contains_string(value: Any) -> bool:
+    stack: list[Any] = [value]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            return True
+        if isinstance(current, Mapping):
+            obj_id = id(current)
+            if obj_id not in seen:
+                seen.add(obj_id)
+                stack.extend(current.values())
+        elif isinstance(current, (list, tuple, set, frozenset)):
+            obj_id = id(current)
+            if obj_id not in seen:
+                seen.add(obj_id)
+                stack.extend(current)
+    return False
+
+
 def _is_blocked_key(key: str, value: Any) -> bool:
     lower = key.lower()
     if any(sub in lower for sub in _BLOCKED_KEY_SUBSTRINGS):
@@ -90,7 +110,7 @@ def _is_blocked_key(key: str, value: Any) -> bool:
         return True
     if "api" in parts and "key" in parts:
         return True
-    if isinstance(value, str) and "token" in lower:
+    if "token" in lower and _contains_string(value):
         return True
     return False
 

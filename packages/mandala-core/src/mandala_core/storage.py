@@ -137,8 +137,12 @@ class R2BlobStore:
             region=self._region,
             content_type=content_type,
         )
-        async with self._client_ctx() as client:
-            resp = await client.put(url, content=data, headers={"Content-Type": content_type})
+        try:
+            async with self._client_ctx() as client:
+                resp = await client.put(url, content=data, headers={"Content-Type": content_type})
+        except httpx.HTTPError as exc:
+            # Never chain raw httpx errors whose request URL embeds signed query parameters.
+            raise RuntimeError(f"R2 PUT failed: {type(exc).__name__}") from None
         if resp.status_code >= 400:
             # Never raise raw httpx.HTTPStatusError which embeds signed query parameters.
             raise RuntimeError(f"R2 PUT failed with HTTP {resp.status_code} for key '{valid_key}'.")
@@ -159,8 +163,11 @@ class R2BlobStore:
             self._secret_access_key,
             region=self._region,
         )
-        async with self._client_ctx() as client:
-            resp = await client.get(url)
+        try:
+            async with self._client_ctx() as client:
+                resp = await client.get(url)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"R2 GET failed: {type(exc).__name__}") from None
         if resp.status_code >= 400:
             raise RuntimeError(f"R2 GET failed with HTTP {resp.status_code} for key '{valid_key}'.")
         return resp.content

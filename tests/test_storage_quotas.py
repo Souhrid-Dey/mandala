@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -672,3 +673,139 @@ def test_telemetry_truncates_attributes_to_4kb_and_strips_raw_prompts(
     finally:
         provider_otlp.shutdown()
         provider_local.shutdown()
+
+
+class _FaultInjectingQuotaStore:
+    def __init__(self, inner: InMemoryQuotaStore, *, fail_once_provider: str) -> None:
+        self._inner = inner
+        self._fail_once_provider = fail_once_provider
+        self._failed = False
+        self.calls: list[tuple[str, int, int]] = []
+
+    async def get_usage(
+        self,
+        bucket_date: date,
+        provider: str,
+        scope: QuotaScope,
+    ) -> tuple[int, int]:
+        return await self._inner.get_usage(bucket_date, provider, scope)
+
+    async def add_usage(
+        self,
+        bucket_date: date,
+        provider: str,
+        scope: QuotaScope,
+        delta_requests: int,
+        delta_tokens: int,
+    ) -> tuple[int, int]:
+        self.calls.append((provider, delta_requests, delta_tokens))
+        await asyncio.sleep(0)
+        if provider == self._fail_once_provider and delta_requests > 0 and not self._failed:
+            self._failed = True
+            raise RuntimeError("transient db error on failover charge")
+        return await self._inner.add_usage(
+            bucket_date, provider, scope, delta_requests, delta_tokens
+        )
+
+
+@pytest.mark.asyncio
+async def test_quota_reconcile_concurrent_and_partial_failover_retry() -> None:
+    day = date(2026, 12, 31)
+    limits: dict[tuple[str, QuotaScope], ProviderLimits] = {
+        ("gemini", "owner"): ProviderLimits(daily_requests=100, daily_tokens=10_000),
+        ("groq", "owner"): ProviderLimits(daily_requests=100, daily_tokens=10_000),
+    }
+
+    # Concurrent reconcile() calls on the same reservation execute refund/charge only once.
+    concurrent_inner = InMemoryQuotaStore()
+    concurrent_store = _FaultInjectingQuotaStore(concurrent_inner, fail_once_provider="none")
+    concurrent_guard = QuotaGuard(concurrent_store, limits=limits, clock=lambda: day)
+    r_conc = await concurrent_guard.check_and_reserve("gemini", "owner", 300, bucket_date=day)
+    await asyncio.gather(
+        concurrent_guard.reconcile(r_conc, actual_tokens=200, served_provider="groq"),
+        concurrent_guard.reconcile(r_conc, actual_tokens=200, served_provider="groq"),
+    )
+    assert await concurrent_inner.get_usage(day, "gemini", "owner") == (0, 0)
+    assert await concurrent_inner.get_usage(day, "groq", "owner") == (1, 200)
+    # 1 initial reserve + 1 refund + 1 failover charge.
+    assert concurrent_store.calls == [
+        ("gemini", 1, 300),
+        ("gemini", -1, -300),
+        ("groq", 1, 200),
+    ]
+
+    # Partial failover failure: refund succeeds, charge raises; retry ONLY retries charge.
+    partial_inner = InMemoryQuotaStore()
+    partial_store = _FaultInjectingQuotaStore(partial_inner, fail_once_provider="groq")
+    partial_guard = QuotaGuard(partial_store, limits=limits, clock=lambda: day)
+    r_part = await partial_guard.check_and_reserve("gemini", "owner", 400, bucket_date=day)
+
+    with pytest.raises(RuntimeError, match="transient db error"):
+        await partial_guard.reconcile(r_part, actual_tokens=250, served_provider="groq")
+    assert r_part.reconciled is False
+    assert await partial_inner.get_usage(day, "gemini", "owner") == (0, 0)
+    assert await partial_inner.get_usage(day, "groq", "owner") == (0, 0)
+
+    # Seed an unrelated gemini reservation to prove retry never double-refunds gemini.
+    await partial_inner.add_usage(day, "gemini", "owner", 1, 999)
+    await partial_guard.reconcile(r_part, actual_tokens=250, served_provider="groq")
+    assert r_part.reconciled is True
+    assert await partial_inner.get_usage(day, "gemini", "owner") == (1, 999)
+    assert await partial_inner.get_usage(day, "groq", "owner") == (1, 250)
+    assert partial_store.calls == [
+        ("gemini", 1, 400),
+        ("gemini", -1, -400),
+        ("groq", 1, 250),
+        ("groq", 1, 250),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_r2_blob_store_sanitizes_httpx_transport_errors() -> None:
+    key_material = "".join(["TEST", "R2", "KEY", "MATERIAL"])
+
+    def fail_connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"boom {request.url}", request=request)
+
+    def fail_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.TimeoutException(f"timeout {request.url}", request=request)
+
+    for method_name, transport, expected_cls in (
+        ("PUT", httpx.MockTransport(fail_connect), "ConnectError"),
+        ("GET", httpx.MockTransport(fail_timeout), "TimeoutException"),
+    ):
+        store = R2BlobStore(
+            endpoint="https://acct123.r2.cloudflarestorage.com",
+            bucket="mandala-artifacts",
+            access_key_id="R2ACCESSKEYEXAMPLE",
+            secret_access_key=key_material,
+            transport=transport,
+        )
+        with pytest.raises(RuntimeError) as exc_info:
+            if method_name == "PUT":
+                await store.put_bytes("tasks/1/a.bin", b"data")
+            else:
+                await store.get_bytes("tasks/1/a.bin")
+        assert exc_info.value.__cause__ is None
+        msg = str(exc_info.value)
+        assert msg == f"R2 {method_name} failed: {expected_cls}"
+        assert "X-Amz-Signature" not in msg
+        assert "X-Amz-Credential" not in msg
+        assert key_material not in msg
+
+
+def test_telemetry_drops_token_keys_with_string_sequences_and_mappings() -> None:
+    safe = safe_span_attributes(
+        {
+            "auth_tokens": ["raw-opaque-token"],
+            "refresh_tokens": ("raw-refresh",),
+            "token_meta": {"nested": "raw-nested-token"},
+            "completion_tokens": 42,
+            "tokens_per_step": [10, 20],
+        }
+    )
+    assert "auth_tokens" not in safe
+    assert "refresh_tokens" not in safe
+    assert "token_meta" not in safe
+    assert safe["completion_tokens"] == 42
+    assert safe["tokens_per_step"] == [10, 20]

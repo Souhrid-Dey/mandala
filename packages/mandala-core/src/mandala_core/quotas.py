@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
@@ -87,6 +87,9 @@ class QuotaReservation:
     reserved_tokens: int
     warned: bool
     reconciled: bool = False
+    _reconciling: bool = field(default=False, init=False, repr=False, compare=False)
+    _refunded: bool = field(default=False, init=False, repr=False, compare=False)
+    _charged: bool = field(default=False, init=False, repr=False, compare=False)
 
 
 class QuotaStore(Protocol):
@@ -325,43 +328,54 @@ class QuotaGuard:
         failed: bool = False,
     ) -> None:
         """Idempotently settle a reservation on completion, failure refund, or failover."""
-        if reservation.reconciled:
+        if reservation.reconciled or reservation._reconciling:
             return
         if actual_tokens < 0:
             raise ValueError("actual_tokens must be non-negative.")
 
-        if failed:
-            await self._store.add_usage(
-                reservation.bucket_date,
-                reservation.provider,
-                reservation.scope,
-                -reservation.reserved_requests,
-                -reservation.reserved_tokens,
-            )
-        elif served_provider and served_provider != reservation.provider:
-            await self._store.add_usage(
-                reservation.bucket_date,
-                reservation.provider,
-                reservation.scope,
-                -reservation.reserved_requests,
-                -reservation.reserved_tokens,
-            )
-            await self._store.add_usage(
-                reservation.bucket_date,
-                served_provider,
-                reservation.scope,
-                reservation.reserved_requests,
-                actual_tokens,
-            )
-        else:
-            token_delta = actual_tokens - reservation.reserved_tokens
-            if token_delta != 0:
-                await self._store.add_usage(
-                    reservation.bucket_date,
-                    reservation.provider,
-                    reservation.scope,
-                    0,
-                    token_delta,
-                )
+        reservation._reconciling = True
+        try:
+            if failed:
+                if not reservation._refunded:
+                    await self._store.add_usage(
+                        reservation.bucket_date,
+                        reservation.provider,
+                        reservation.scope,
+                        -reservation.reserved_requests,
+                        -reservation.reserved_tokens,
+                    )
+                    reservation._refunded = True
+            elif served_provider and served_provider != reservation.provider:
+                if not reservation._refunded:
+                    await self._store.add_usage(
+                        reservation.bucket_date,
+                        reservation.provider,
+                        reservation.scope,
+                        -reservation.reserved_requests,
+                        -reservation.reserved_tokens,
+                    )
+                    reservation._refunded = True
+                if not reservation._charged:
+                    await self._store.add_usage(
+                        reservation.bucket_date,
+                        served_provider,
+                        reservation.scope,
+                        reservation.reserved_requests,
+                        actual_tokens,
+                    )
+                    reservation._charged = True
+            else:
+                token_delta = actual_tokens - reservation.reserved_tokens
+                if token_delta != 0 and not reservation._charged:
+                    await self._store.add_usage(
+                        reservation.bucket_date,
+                        reservation.provider,
+                        reservation.scope,
+                        0,
+                        token_delta,
+                    )
+                    reservation._charged = True
 
-        reservation.reconciled = True
+            reservation.reconciled = True
+        finally:
+            reservation._reconciling = False
