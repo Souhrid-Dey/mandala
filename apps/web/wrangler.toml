@@ -2,10 +2,9 @@ name = "mandala-web"
 compatibility_date = "2025-01-01"
 pages_build_output_dir = "dist"
 
-# Fill KV namespace ID during Task 0.7 (never commit secret values!)
-# [[kv_namespaces]]
-# binding = "DEMO_QUOTA_KV"
-# id = "<KV_NAMESPACE_ID>"
+[[kv_namespaces]]
+binding = "DEMO_QUOTA_KV"
+id = "1b4ea5c982cd48c8a31afd0ff7428d87"
 
 [vars]
 DEMO_SANDBOX_ENABLED = "true"

@@ -559,7 +559,7 @@ Confirm every line exists locally in `deploy/live/.env` (never committed!) befor
   - Create: `packages/mandala-core/src/mandala_core/hooks.py`
   - Test: `tests/test_privacy_auth_hooks.py`
 - **Produces:**
-  - `scan_sensitivity(text: str) -> SensitivityReport(level, findings: list[Finding], redacted_text: str)`: detects API keys (`AIza`, `gsk_`, `sk-`, `ghp_`, `AKIA`, PEM headers), emails, phone numbers, card-like Luhn numbers, tax/PAN/SSN/bank patterns, line-split/base64/hex/URL-decoded secret substrings, high-entropy tokens (`H >= 4.7` len `>= 28`, excluding UUIDs/URL slugs/SHA commit hashes!), and `[PRIVATE]` markers. **Also runs on R2 artifact bodies on read** (first `256 KB` chunked scan) before any cloud LLM call!
+  - `scan_sensitivity(text: str) -> SensitivityReport(level, findings: list[Finding], redacted_text: str)`: detects API keys (`AIza`, `AQ\.`, `gsk_`, `nvapi-`, `cfut_`, `sk-`, `ghp_`, `github_pat_`, `AKIA`, PEM headers), emails, phone numbers, card-like Luhn numbers, tax/PAN/SSN/bank patterns, line-split/base64/hex/URL-decoded secret substrings, high-entropy tokens (`H >= 4.7` len `>= 28`, excluding UUIDs/URL slugs/SHA commit hashes!), and `[PRIVATE]` markers. **Also runs on R2 artifact bodies on read** (first `256 KB` chunked scan) before any cloud LLM call!
   - `sign_callback(secret: bytes, timestamp: int, nonce: str, body: bytes) -> dict[str, str]` & `verify_callback(headers, body, secret, max_skew_sec=300, nonce_store=PostgresNonceStore) -> bool` (constant-time `hmac.compare_digest` + persistent `used_nonces` table surviving restarts!).
   - `HookPipeline` (ECC-inspired): `pre_llm(ctx)` (privacy taint gate + quota check + context cap + blocks `sensitive` from `council_mode`/`llm_cache`/`memories` cross-leak), `pre_tool(ctx)` (tool allow-list + approval flag check + blocks `web_fetch` when tainted `sensitive`), `post_tool(ctx)` (strips/escapes closing tags & wraps untrusted external text in **per-call random nonce tag** `<untrusted_{nonce}>...</untrusted_{nonce}>` + truncates `> 32 KB` to R2 pointer!), `pre_complete(ctx)` (validates Pydantic output + scans for leaked secrets before returning/logging/storing `tasks.summary` or Grafana spans!).
 - **Tests (incl. Review Focus #1 & #2):**
@@ -604,7 +604,7 @@ Confirm every line exists locally in `deploy/live/.env` (never committed!) befor
   - Create: `scripts/validate_bifrost_config.py`
   - Test: `tests/test_gateway.py`
 - **Verified Bifrost Config Rules (`validate_bifrost_config.py` enforces all 5!):**
-  - Use **`"env.VAR_NAME"`** dot notation (`"env.GEMINI_API_KEY"`, `"env.GROQ_API_KEY"`, `"env.OPENROUTER_API_KEY"` — **never** `"env:VAR"`!).
+  - Use **`"env.VAR_NAME"`** dot notation (`"env.GEMINI_API_KEY"`, `"env.GROQ_API_KEY"`, `"env.NVIDIA_API_KEY"`, `"env.CF_WORKERS_AI_TOKEN"`, optional `"env.OPENROUTER_API_KEY"` — **never** `"env:VAR"`!). Route Gemini via Bifrost's native Gemini provider (new `AQ.` Google AI Studio Auth Keys may fail on generic OpenAI-compat wrappers).
   - **`auth_config`:** `{ "is_enabled": true, "admin_username": "env.BIFROST_ADMIN_USER", "admin_password": "env.BIFROST_ADMIN_PASSWORD", "disable_auth_on_inference": false }`.
   - **`logs_store`:** `{ "enabled": false }` (prevents SQLite `39 MB+` RAM pool + full prompt/response bodies written onto `pd-standard`!).
   - **Pure file-only GitOps mode:** omit `config_store` so edits to `config.json` always take effect on restart (enabling `config_store` locks overrides into SQLite!).
