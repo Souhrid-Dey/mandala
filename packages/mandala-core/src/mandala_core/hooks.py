@@ -73,7 +73,7 @@ class HookPipeline:
     async def pre_llm(self, ctx: HookContext, prompt: str) -> str:
         """Enforce privacy taint rules, quota limits, and context token cap prior to LLM call."""
         report = scan_sensitivity(prompt)
-        if report.level == "sensitive":
+        if report.level == "sensitive" or ctx.memory_sensitivity == "sensitive":
             ctx.tainted_sensitive = True
 
         is_sensitive = ctx.tainted_sensitive or ctx.task.sensitivity == "sensitive"
@@ -159,7 +159,7 @@ class HookPipeline:
             except ValidationError as exc:
                 raise HookViolationError(
                     "pre_complete", f"invalid_output_schema:{exc.title}"
-                ) from exc
+                ) from None
 
         report = scan_sensitivity(output_text)
         if report.level == "sensitive":

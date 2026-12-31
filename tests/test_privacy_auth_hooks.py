@@ -94,8 +94,9 @@ class _FakeQuotaChecker:
 
 
 class _FakeCursor:
-    def __init__(self, seen: set[str]) -> None:
-        self._seen = seen
+    def __init__(self, committed: set[str], pending: set[str] | None = None) -> None:
+        self._committed = committed
+        self._pending = pending
         self.executed: list[tuple[str, tuple[Any, ...] | None]] = []
         self._last_row: tuple[Any, ...] | None = None
 
@@ -110,10 +111,14 @@ class _FakeCursor:
         if query.lstrip().upper().startswith("INSERT INTO USED_NONCES"):
             assert params is not None
             nonce = str(params[0])
-            if nonce in self._seen:
+            in_tx = self._pending is not None and nonce in self._pending
+            if nonce in self._committed or in_tx:
                 self._last_row = None
             else:
-                self._seen.add(nonce)
+                if self._pending is not None:
+                    self._pending.add(nonce)
+                else:
+                    self._committed.add(nonce)
                 self._last_row = (nonce,)
         else:
             self._last_row = None
@@ -123,13 +128,32 @@ class _FakeCursor:
 
 
 class _FakeAsyncConnection:
-    def __init__(self) -> None:
+    def __init__(self, *, autocommit: bool = False) -> None:
+        self.autocommit = autocommit
         self.seen: set[str] = set()
+        self._pending: set[str] = set()
         self.cursors: list[_FakeCursor] = []
+        self.commit_count = 0
+        self.rollback_count = 0
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        self._pending = set()
+        try:
+            yield
+        except Exception:
+            self._pending.clear()
+            self.rollback_count += 1
+            raise
+        else:
+            self.seen.update(self._pending)
+            self._pending.clear()
+            self.commit_count += 1
 
     @asynccontextmanager
     async def cursor(self) -> AsyncIterator[_FakeCursor]:
-        cur = _FakeCursor(self.seen)
+        pending = None if self.autocommit else self._pending
+        cur = _FakeCursor(self.seen, pending)
         self.cursors.append(cur)
         yield cur
 
@@ -381,12 +405,153 @@ async def test_hmac_rejects_tampered_body_stale_timestamp_and_persisted_nonce_re
         "INSERT INTO used_nonces" in q and "ON CONFLICT (nonce) DO NOTHING RETURNING nonce" in q
         for q in first_queries
     )
+    assert fake_conn.commit_count == 2
+    assert fake_conn.rollback_count == 0
 
     # PostgresNonceStore also accepts a direct async connection.
     pg_direct = PostgresNonceStore(fake_conn)
     direct_headers = sign_callback(hmac_key, ts, "pg-nonce-direct", body)
     assert await verify_callback(direct_headers, body, hmac_key, pg_direct, now=ts) is True
     assert await verify_callback(direct_headers, body, hmac_key, pg_direct, now=ts) is False
+    assert fake_conn.commit_count == 4
+
+
+@pytest.mark.asyncio
+async def test_hmac_rejects_non_ascii_signature_without_raising() -> None:
+    hmac_key = b"unit-test-callback-signing-bytes"
+    body = b'{"ok":true}'
+    ts = int(time.time())
+    store = InMemoryNonceStore()
+    bad_sig_headers = {
+        SIG_HEADER: "sha256=" + ("\u00e9" * 64),
+        TS_HEADER: str(ts),
+        NONCE_HEADER: "nonce-non-ascii",
+    }
+    assert await verify_callback(bad_sig_headers, body, hmac_key, store, now=ts) is False
+    short_non_ascii = {
+        SIG_HEADER: "sha256=\u2603",
+        TS_HEADER: str(ts),
+        NONCE_HEADER: "nonce-non-ascii-2",
+    }
+    assert await verify_callback(short_non_ascii, body, hmac_key, store, now=ts) is False
+
+
+def test_line_split_obfuscation_after_alphanumeric_line() -> None:
+    part1 = "sk-" + "or-" + "SplitAfterWord12"
+    part2 = "34567890ABCDEFGH"
+    text = f"Here is my key\n{part1}\n{part2}\n\nNext paragraph stays."
+    report = scan_sensitivity(text)
+    assert report.level == "sensitive"
+    assert part1 not in report.redacted_text
+    assert part2 not in report.redacted_text
+    assert "Next paragraph stays." in report.redacted_text
+
+    # Split inside the prefix itself after a prose line is also caught.
+    prefix_split = "Here is my key\ns\nk-\nor-\n" + part1[6:] + "\n" + part2
+    prefix_report = scan_sensitivity(prefix_split)
+    assert prefix_report.level == "sensitive"
+    assert part2 not in prefix_report.redacted_text
+
+
+def test_encoded_budgets_do_not_starve_hex_or_url_scans() -> None:
+    # > 1,024 benign 16+ char tokens precede hex and URL-encoded secrets.
+    noise_words = " ".join(f"TokenIdentPrefix{i:04d}" for i in range(1200))
+    noise_snake = " ".join("benign_snake_identifier" for _ in range(1200))
+    hex_secret = ("gsk_" + "UnstarvedHexSecret12345").encode("ascii").hex()
+    url_email = urllib.parse.quote("alert@internal.example", safe="")
+    payload = f"{noise_words} {noise_snake} {hex_secret} {url_email}"
+    report = scan_sensitivity(payload)
+    assert report.level == "sensitive"
+    assert hex_secret not in report.redacted_text
+    assert url_email not in report.redacted_text
+    labels = {item.label for item in report.findings}
+    assert any(label.startswith("hex_") for label in labels)
+    assert any(label.startswith("url_") for label in labels)
+
+
+def test_entropy_catches_mixed_case_tokens_with_multiple_slashes() -> None:
+    mixed_with_slashes = "aB3/dE9fG2/hJ7kL4mN8pQ1rS6tU0vW5xY"
+    report = scan_sensitivity(f"blob={mixed_with_slashes}")
+    assert report.level == "sensitive"
+    assert mixed_with_slashes not in report.redacted_text
+    assert any(f.kind == "entropy" for f in report.findings)
+
+    # Lowercase URL path with multiple slashes stays ignored.
+    lower_path = "docs/guides/getting-started/architecture-overview"
+    clean = scan_sensitivity(f"path={lower_path}")
+    assert clean.level == "public"
+    assert clean.findings == []
+
+
+def test_url_encoded_scan_avoids_quadratic_redos() -> None:
+    adversarial = ("a" * 262_144) + "%"
+    start = time.perf_counter()
+    report = scan_sensitivity(adversarial)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 2.0
+    assert report.level == "public"
+
+
+def test_oversized_encoded_candidates_scan_aligned_prefix() -> None:
+    # > 65,536 char base64 candidate with a secret in the prefix.
+    b64_raw_secret = ("AIza" + "SyOversizedPrefixKey12345678").encode("ascii")
+    b64_prefix = base64.b64encode(b64_raw_secret + (b"X" * 52_000)).decode("ascii")
+    assert len(b64_prefix) > 65_536
+    b64_report = scan_sensitivity(b64_prefix)
+    assert b64_report.level == "sensitive"
+    assert b64_prefix not in b64_report.redacted_text
+    assert any(f.label.startswith("base64_") for f in b64_report.findings)
+
+    # > 65,536 char hex candidate with a secret in the prefix.
+    hex_raw_secret = ("gsk_" + "OversizedHexSecret12345678").encode("ascii")
+    hex_prefix = (hex_raw_secret + (b"A" * 34_000)).hex()
+    assert len(hex_prefix) > 65_536
+    hex_report = scan_sensitivity(hex_prefix)
+    assert hex_report.level == "sensitive"
+    assert hex_prefix not in hex_report.redacted_text
+    assert any(f.label.startswith("hex_") for f in hex_report.findings)
+
+
+@pytest.mark.asyncio
+async def test_pre_complete_validation_error_does_not_chain_secret() -> None:
+    pipeline = HookPipeline()
+    ctx = HookContext(task=_make_task(), manifest=_make_manifest())
+    raw_secret = "sk-" + "ant-" + "SecretInsideBadJson123456"
+    bad_json = json.dumps({"summary": f"leaked {raw_secret}"})  # missing required `score`
+    with pytest.raises(HookViolationError) as exc_info:
+        await pipeline.pre_complete(ctx, bad_json, output_model=_SummaryOutput)
+    assert exc_info.value.__cause__ is None
+    assert raw_secret not in str(exc_info.value)
+    assert raw_secret not in exc_info.value.reason
+
+
+@pytest.mark.asyncio
+async def test_sensitive_memory_on_ollama_taints_context_and_blocks_council_and_web_fetch() -> None:
+    pipeline = HookPipeline()
+    manifest = _make_manifest()
+
+    ctx_council = HookContext(
+        task=_make_task(council_mode=True),
+        manifest=manifest,
+        provider="ollama",
+        memory_sensitivity="sensitive",
+    )
+    with pytest.raises(HookViolationError) as exc_council:
+        await pipeline.pre_llm(ctx_council, "benign prompt")
+    assert exc_council.value.hook == "pre_llm"
+    assert ctx_council.tainted_sensitive is True
+
+    ctx_taint = HookContext(
+        task=_make_task(council_mode=False),
+        manifest=manifest,
+        provider="ollama",
+        memory_sensitivity="sensitive",
+    )
+    assert await pipeline.pre_llm(ctx_taint, "benign prompt") == "benign prompt"
+    assert ctx_taint.tainted_sensitive is True
+    with pytest.raises(HookViolationError) as exc_fetch:
+        await pipeline.pre_tool(ctx_taint, "web_fetch", {"url": "https://example.com"})
+    assert exc_fetch.value.hook == "pre_tool"
 
 
 @pytest.mark.asyncio

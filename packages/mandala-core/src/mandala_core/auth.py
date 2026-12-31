@@ -36,9 +36,9 @@ class _AsyncCursorProtocol(Protocol):
     async def fetchone(self) -> tuple[Any, ...] | None: ...
 
 
-@runtime_checkable
 class _AsyncConnectionProtocol(Protocol):
     def cursor(self) -> AbstractAsyncContextManager[_AsyncCursorProtocol]: ...
+    def transaction(self) -> AbstractAsyncContextManager[Any]: ...
 
 
 @runtime_checkable
@@ -103,7 +103,7 @@ class PostgresNonceStore:
         if not nonce:
             return False
         exp_utc = _to_utc(expires_at)
-        async with self._acquire() as conn, conn.cursor() as cur:
+        async with self._acquire() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(_DELETE_EXPIRED_SQL)
             await cur.execute(_INSERT_NONCE_SQL, (nonce, exp_utc))
             row = await cur.fetchone()
@@ -149,7 +149,9 @@ async def verify_callback(
     nonce = lower_headers.get(NONCE_HEADER.lower())
     if not sig or not ts_raw or not nonce:
         return False
-    if not sig.startswith(_SIG_PREFIX):
+    if not sig.startswith(_SIG_PREFIX) or not sig.isascii():
+        return False
+    if len(sig) != len(_SIG_PREFIX) + 64:
         return False
     if any(ch.isspace() for ch in nonce):
         return False
